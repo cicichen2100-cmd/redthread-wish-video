@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
 from typing import Any
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops
+
+import fireworks
 
 
 def find_ffmpeg() -> str | None:
@@ -88,8 +91,10 @@ def export_video(
     fps: int = 24,
     duration: float = 19.5,
     video_size: tuple[int, int] | None = None,
+    firework_bursts: list[dict[str, Any]] | None = None,
+    upper_alpha: Image.Image | None = None,
 ) -> dict[str, Any]:
-    """Stream run-length encoded word-pop frames to ffmpeg and mux with exact BGM."""
+    """Stream run-length encoded word-pop frames (plus restrained finale fireworks) to ffmpeg."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError('FFMPEG_MISSING: ffmpeg is required to render the final MP4 video.')
@@ -107,17 +112,32 @@ def export_video(
     for ev in events:
         f = max(1, min(total_frames - 1, int(ev['frame'])))
         by_frame.setdefault(f, []).append(ev)
-    change_frames = sorted(by_frame.keys())
 
-    # Build state timeline: list of (start_frame, repeat_count, frame_events)
-    states: list[tuple[int, int, list[dict[str, Any]]]] = []
-    boundaries = [0] + change_frames + [total_frames]
+    bursts = firework_bursts or []
+    inv_upper_alpha = (
+        ImageChops.invert(upper_alpha.convert('L'))
+        if (bursts and upper_alpha is not None)
+        else None
+    )
+    panel_size = upper_alpha.size if upper_alpha is not None else (canvas_size[0], canvas_size[1] // 2)
+    fw_start_frame = (
+        max(0, min(total_frames, math.floor(min(b['t_start'] for b in bursts) * fps)))
+        if (bursts and inv_upper_alpha is not None)
+        else total_frames
+    )
+
+    # Build fast run-length static states up to fw_start_frame, then per-frame steps during finale fireworks
+    static_changes = sorted(f for f in by_frame.keys() if f < fw_start_frame)
+    states: list[tuple[int, int, list[dict[str, Any]], bool]] = []
+    boundaries = [0] + static_changes + [fw_start_frame]
     for i in range(len(boundaries) - 1):
         f_start = boundaries[i]
         f_end = boundaries[i + 1]
         if f_end <= f_start:
             continue
-        states.append((f_start, f_end - f_start, by_frame.get(f_start, [])))
+        states.append((f_start, f_end - f_start, by_frame.get(f_start, []), False))
+    for f in range(fw_start_frame, total_frames):
+        states.append((f, 1, by_frame.get(f, []), True))
 
     # Choose encoder (libx264 preferred for universal iOS/Android/web compatibility)
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -125,6 +145,13 @@ def export_video(
     tmp_mp4.unlink(missing_ok=True)
 
     mid_target = total_frames // 2
+    last_word_frame = max(by_frame.keys()) if by_frame else 0
+    # Finale snapshot: right after the last word pops in while subtle fireworks are gently blooming
+    finale_target = (
+        min(total_frames - 1, max(last_word_frame, round((min(b['t_start'] for b in bursts) + 1.45) * fps)))
+        if bursts
+        else total_frames - 1
+    )
     mid_im: Image.Image | None = None
     start_im: Image.Image | None = None
     end_im: Image.Image | None = None
@@ -151,20 +178,31 @@ def export_video(
         working = base_canvas_rgba.copy()
         written_frames = 0
         try:
-            for f_start, repeat, evs in states:
+            for f_start, repeat, evs, has_fx in states:
                 for ev in evs:
                     working.alpha_composite(ev['patch'], tuple(ev['position']))
-                rgb_full = working.convert('RGB')
+                frame_rgba = working
+                if has_fx and inv_upper_alpha is not None:
+                    overlay = fireworks.render_fireworks_overlay(
+                        bursts, f_start / fps, panel_size, inv_upper_alpha,
+                    )
+                    if overlay is not None:
+                        frame_rgba = working.copy()
+                        frame_rgba.alpha_composite(overlay, (0, 0))
+                rgb_full = frame_rgba.convert('RGB')
                 if start_im is None:
                     start_im = rgb_full.copy()
                 if mid_im is None and f_start + repeat > mid_target:
                     mid_im = rgb_full.copy()
+                if end_im is None and f_start + repeat > finale_target:
+                    end_im = rgb_full.copy()
                 rgb_out = rgb_full if out_size == canvas_size else rgb_full.resize(out_size, Image.Resampling.LANCZOS)
                 raw = rgb_out.tobytes()
                 for _ in range(repeat):
                     proc.stdin.write(raw)
                     written_frames += 1
-            end_im = working.convert('RGB')
+            if end_im is None:
+                end_im = working.convert('RGB')
         except BrokenPipeError:
             pass
         finally:

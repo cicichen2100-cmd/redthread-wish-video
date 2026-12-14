@@ -22,6 +22,7 @@ except ImportError:
     raise SystemExit(2)
 
 import check_font_glyphs as glyphs
+import fireworks
 import recolor_theme_paper as paper
 import render_connector as connector
 import video_export
@@ -118,7 +119,7 @@ def validate_config(data, base_dir):
         'source', 'mask', 'head_box', 'upper_body_box', 'protected_boxes',
         'title', 'words', 'english', 'japanese',
         'theme', 'accent', 'word_color', 'connector_color', 'silhouette', 'glow',
-        'loop_side', 'video_size', 'seed', 'anchor', 'subject_point',
+        'loop_side', 'video_size', 'fireworks', 'seed', 'anchor', 'subject_point',
         'segmentation', 'background',
     }
     unknown = set(data) - allowed_fields
@@ -199,6 +200,12 @@ def validate_config(data, base_dir):
         data['video_size'] = [vs[0], vs[1]]
     else:
         data['video_size'] = list(DEFAULT_VIDEO_SIZE)
+
+    if 'fireworks' in data and data['fireworks'] is not None:
+        if not isinstance(data['fireworks'], bool):
+            raise RenderError('INVALID_CONFIG', 'fireworks must be a boolean (true or false).')
+    else:
+        data['fireworks'] = True
 
     if not isinstance(data.get('seed', 29), int) or isinstance(data.get('seed'), bool):
         raise RenderError('INVALID_CONFIG', 'seed must be an integer.')
@@ -1191,12 +1198,20 @@ def render(config, out, report):
     )
     base_canvas.alpha_composite(title_layer, (0, 0))
 
+    # Plan restrained editorial New Year fireworks behind upper silhouette (final ~3s)
+    firework_bursts = (
+        fireworks.plan_fireworks(photo.convert('RGB'), alpha, seed=config['seed'], duration=duration)
+        if config.get('fireworks', True)
+        else []
+    )
+
     # Export final MP4 with exact bundled BGM + generate start/mid/end review sheets
     video_size = tuple(config['video_size'])
     try:
         video_meta = video_export.export_video(
             base_canvas, events, BGM, final_mp4, work,
             fps=fps, duration=duration, video_size=video_size,
+            firework_bursts=firework_bursts, upper_alpha=alpha,
         )
     except Exception as exc:
         raise RenderError('VIDEO_EXPORT_FAILED', str(exc), 'Check ffmpeg availability and writable output directory.') from exc
@@ -1214,6 +1229,21 @@ def render(config, out, report):
         'alpha_reused_exactly': cream.getchannel('A').tobytes() == canonical.getchannel('A').tobytes(),
         'lower_rgb_matches_canonical': lower_rgb_verified,
         'lower_layer_rgba_matches_canonical': lower_rgba_verified,
+        'fireworks': {
+            'enabled': bool(config.get('fireworks', True)),
+            'burst_count': len(firework_bursts),
+            'bursts': [
+                {
+                    'id': b['id'],
+                    'center': b['center'],
+                    't_start': b['t_start'],
+                    't_end': b['t_end'],
+                    'radius': b['radius'],
+                    'palette': b['palette']['name'],
+                }
+                for b in firework_bursts
+            ],
+        },
         'wordcloud': {
             'title': wc_layout['title']['text'],
             'title_size': wc_layout['title_size'],
@@ -1322,6 +1352,7 @@ def main():
         },
         'wordcloud': report['wordcloud'],
         'connector': report['connector'],
+        'fireworks': report['fireworks'],
         'checks': {
             'glyph_coverage': report['glyph_coverage'],
             'alpha_reused_exactly': report['alpha_reused_exactly'],
