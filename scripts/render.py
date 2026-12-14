@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render Redthread Wish-Cloud Video (2027 edition); generate only missing upper-panel background."""
+"""Render Redthread Wish-Cloud Video from a single crop of the original photo."""
 from __future__ import annotations
 
 import argparse
@@ -24,7 +24,7 @@ except ImportError:
 import check_font_glyphs as glyphs
 import fireworks
 import letterhead
-from portrait_crop import portrait_push_in, portrait_window, rebase_annotations
+from portrait_crop import contains_box, portrait_push_in, portrait_window, rebase_annotations
 import recolor_theme_paper as paper
 import render_connector as connector
 import video_export
@@ -119,7 +119,7 @@ def validate_config(data, base_dir):
     if not isinstance(data, dict):
         raise RenderError('INVALID_CONFIG', 'The brief must be a JSON object.')
     allowed_fields = {
-        'source', 'mask', 'head_box', 'upper_body_box', 'protected_boxes',
+        'source', 'mask', 'head_box', 'face_box', 'upper_body_box', 'protected_boxes',
         'title', 'words', 'english', 'japanese',
         'theme', 'paper_style', 'accent', 'word_color', 'connector_color', 'silhouette', 'glow',
         'loop_side', 'video_size', 'fireworks', 'fireworks_style', 'seed', 'anchor', 'subject_point',
@@ -155,22 +155,19 @@ def validate_config(data, base_dir):
             p = Path(data[name]).expanduser()
             data[name] = p.resolve() if p.is_absolute() else (base_dir / p).resolve()
 
-    if 'background' in data:
-        import background_fill
-        try:
-            data['background'] = background_fill.validate_config(data['background'], base_dir)
-        except ValueError as exc:
-            raise RenderError(getattr(exc, 'code', 'INVALID_CONFIG'), getattr(exc, 'message', str(exc)),
-                              getattr(exc, 'remedy', ''), getattr(exc, 'details', {})) from exc
-        if 'image' in data['background']:
-            image_path = Path(data['background']['image']).expanduser()
-            data['background']['image'] = image_path.resolve() if image_path.is_absolute() else (base_dir / image_path).resolve()
+    # Old templates may include background settings. Never open or use them.
+    data.pop('background', None)
 
     for name in ('anchor', 'subject_point'):
         if name in data:
             normalized_point(data[name], name)
     if 'head_box' in data:
         normalized_box(data['head_box'], 'head_box')
+    if 'face_box' in data:
+        face = normalized_box(data['face_box'], 'face_box')
+        head = data.get('head_box')
+        if head is None or any(face[i] < head[i] if i < 2 else face[i] > head[i] for i in range(4)):
+            raise RenderError('INVALID_CONFIG', 'face_box should cover the facial features within head_box.')
     if 'upper_body_box' in data:
         normalized_box(data['upper_body_box'], 'upper_body_box')
         body, head = data['upper_body_box'], data.get('head_box')
@@ -423,37 +420,36 @@ def _edge_evidence_bbox(alpha):
 
 
 def prepare_input(config, source, work, report):
-    """Crop oriented portraits before any layout, using a single source window."""
+    """Crop the oriented source and mask to a single full-bleed panel before layout."""
     size = source.size
     full = (0, 0, *size)
     mask = None
     # Host masks are delivered on the original canvas. Validate that canvas
     # before taking the same pixel slice from both layers. When segmenting
     # locally with annotations, the segmenter receives the crop directly.
-    if 'mask' in config or 'upper_body_box' not in config or 'head_box' not in config:
+    if 'mask' in config or 'subject_point' in config or not config.get('head_box') or not config.get('upper_body_box'):
         mask, segmentation = get_mask(config, source, work)
     subject = _edge_evidence_bbox(mask) if mask is not None else None
     window, mode = portrait_window(size, config, subject)
+    retained = {key: contains_box(size, window, config[key])
+                for key in ('head_box', 'face_box', 'upper_body_box') if key in config}
+    cropped_props = [i for i, box in enumerate(config.get('protected_boxes', []))
+                     if not contains_box(size, window, box)]
     if window != full:
         config = rebase_annotations(config, size, window)
         source = source.crop(window)
         if mask is not None:
             mask = mask.crop(window)
-    if mode == 'protected-fit' and 'upper_body_box' in config:
-        # Include the remaining strip above the hair in the fit, even when the
-        # background solver must relax its normal margins for a tight selfie.
-        box = list(config['upper_body_box'])
-        box[1] = max(0.0, box[1] - .05)
-        config = {**config, 'upper_body_box': box}
     if mask is None:
         mask, segmentation = get_mask(config, source, work)
     report['segmentation'] = segmentation
     report['portrait_crop'] = {
         'applied': window != full, 'mode': mode, 'oriented_size': list(size),
         'box': list(window), 'size': list(source.size),
+        'retained': retained, 'cropped_protected_indices': cropped_props,
         'coordinates': 'oriented source pixels, right and bottom exclusive',
     }
-    if size[1] > size[0] and 'head_box' in config:
+    if 'head_box' in config:
         head = config['head_box']
         region = (math.floor(head[0] * source.width), math.floor(head[1] * source.height),
                   math.ceil(head[2] * source.width), math.ceil(head[3] * source.height))
@@ -463,250 +459,47 @@ def prepare_input(config, source, work, report):
     return config, source, mask
 
 
-def framing_candidates(source, mask, head_box=None, protected_boxes=None, anchor=None, upper_body_box=None,
-                       *, _margin_fraction=1, _background_scale=None, _relax_edges=False):
-    """Prefer the original full-bleed crop; fit protected source pixels before filling gaps."""
+def prepare_subject(source, mask, config):
+    """The source window is already 3:2. Resize both layers once, without padding."""
     if source.size != mask.size:
-        raise RenderError('MASK_SIZE', f'Mask {mask.size} does not match oriented source {source.size}.',
-                          'Create a mask from the EXIF-oriented source, at the same pixel dimensions.')
-    if mask.getbbox() is None or mask.getextrema()[1] < 128:
-        raise RenderError('EMPTY_MASK', 'The mask does not contain a foreground subject.')
-    cover_scale = max(PANEL[0] / source.width, PANEL[1] / source.height)
-    scale = cover_scale if _background_scale is None else _background_scale
-    # An exact 3:2 window must not grow an extra row due to floating-point ceil.
-    resized = (PANEL if _background_scale is None and source.width * PANEL[1] == source.height * PANEL[0]
-               else (math.ceil(source.width * scale), math.ceil(source.height * scale)))
-    raster_scale = [resized[i] / source.size[i] for i in (0, 1)]
-    source_bbox = mask.getbbox()
-    edge_bbox = _edge_evidence_bbox(mask)
-    source_edge_cuts = [edge_bbox[0] == 0, edge_bbox[1] == 0,
-                        edge_bbox[2] == source.width, edge_bbox[3] == source.height]
-    touches_bottom = edge_bbox[3] >= source.height - 2
-    fit_scale = min(PANEL[0] / (source_bbox[2] - source_bbox[0]), PANEL[1] / (source_bbox[3] - source_bbox[1]))
-    geometry = {
-        'source_size': list(source.size), 'subject_bbox': list(source_bbox),
-        'panel_size': list(PANEL), 'alpha_support': 'all nonzero source alpha',
-        'minimum_cover_scale': cover_scale, 'edge_evidence_alpha_threshold': EDGE_ALPHA_THRESHOLD,
-        'source_edge_cuts': source_edge_cuts, 'safety_margins_reduced': _margin_fraction == 0,
-        'maximum_subject_scale': fit_scale,
-        'subject_size_at_cover': [(source_bbox[2] - source_bbox[0]) * cover_scale,
-                                  (source_bbox[3] - source_bbox[1]) * cover_scale],
-        'background_size_at_subject_fit': [source.width * fit_scale, source.height * fit_scale],
-    }
-
-    def crop_bounds(box):
-        result = []
-        for i in (0, 1):
-            low = math.ceil(box[i + 2] * raster_scale[i] - PANEL[i] - 1e-8)
-            high = math.floor(box[i] * raster_scale[i] + 1e-8)
-            pin = _background_scale is None or not _relax_edges or resized[i] >= PANEL[i]
-            if pin and (_background_scale is None or source_edge_cuts[i]):
-                low = max(0, low)
-            if pin and (_background_scale is None or source_edge_cuts[i + 2]):
-                high = min(resized[i] - PANEL[i], high)
-            result.append((low, high))
-        return result
-
-    def feasible(bounds):
-        return all(low <= high for low, high in bounds)
-
-    def union(a, b):
-        return [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
-
-    def pixels(box):
-        return [box[i] * source.size[i % 2] for i in range(4)]
-
-    head_pixels, head_margin, required = None, 0, None
-    if head_box is not None:
-        normalized_box(head_box, 'head_box')
-        head_pixels = pixels(head_box)
-        region = (math.floor(head_pixels[0]), math.floor(head_pixels[1]),
-                  math.ceil(head_pixels[2]), math.ceil(head_pixels[3]))
-        if mask.crop(region).getbbox() is None:
-            raise RenderError('HEAD_REGION_INVALID', 'The supplied head box contains no foreground alpha.',
-                              'Check the complete-head annotation and aligned mask.')
-        head_margin = _margin_fraction * max(2, .02 * max(head_pixels[2] - head_pixels[0], head_pixels[3] - head_pixels[1]))
-        panel_margin = head_margin * max(raster_scale)
-        required = [max(0, head_pixels[0] - panel_margin / raster_scale[0]),
-                    max(0, head_pixels[1] - panel_margin / raster_scale[1]),
-                    min(source.width, head_pixels[2] + panel_margin / raster_scale[0]),
-                    min(source.height, head_pixels[3] + panel_margin / raster_scale[1])]
-        geometry.update({'head_box_source': head_pixels, 'head_margin_source_pixels': head_margin})
-    if upper_body_box is not None:
-        normalized_box(upper_body_box, 'upper_body_box')
-        body_pixels = pixels(upper_body_box)
-        if head_pixels and any(body_pixels[i] > head_pixels[i] if i < 2 else body_pixels[i] < head_pixels[i] for i in range(4)):
-            raise RenderError('INVALID_CONFIG', 'upper_body_box must include head_box.')
-    else:
-        body_pixels = list(source_bbox)
-    required = body_pixels if required is None else union(required, body_pixels)
-    geometry['upper_body_box_source'] = body_pixels
-    geometry['body_protection_source'] = 'upper_body_box' if upper_body_box is not None else 'complete-alpha-bounds'
-    for box in protected_boxes or []:
-        normalized_box(box, 'protected_boxes entry')
-        values = pixels(box)
-        padded = [max(0, values[0] - 2 * _margin_fraction), max(0, values[1] - 2 * _margin_fraction),
-                  min(source.width, values[2] + 2 * _margin_fraction), min(source.height, values[3] + 2 * _margin_fraction)]
-        required = padded if required is None else union(required, padded)
-    if anchor is not None:
-        normalized_point(anchor, 'anchor')
-        ax, ay = anchor[0] * source.width, anchor[1] * source.height
-        point_box = [max(0, ax - 8 * _margin_fraction / raster_scale[0]), max(0, ay - 8 * _margin_fraction / raster_scale[1]),
-                     min(source.width, ax + 8 * _margin_fraction / raster_scale[0]), min(source.height, ay + 8 * _margin_fraction / raster_scale[1])]
-        required = point_box if required is None else union(required, point_box)
-    if required[1] > edge_bbox[1]:
-        geometry['mask_top_guard'] = {'source_y': edge_bbox[1], 'previous_required_y': required[1]}
-        required = [required[0], edge_bbox[1], required[2], required[3]]
-    geometry.update({'protected_boxes': protected_boxes or [], 'requested_anchor': anchor,
-                     'required_region_source': required})
-    if required is not None and (required[0] < 0 or required[1] < 0 or required[2] > source.width or
-                                 required[3] > source.height or not feasible(crop_bounds(required))):
-        if _margin_fraction:
-            return framing_candidates(source, mask, head_box, protected_boxes, anchor, upper_body_box,
-                                      _margin_fraction=0, _background_scale=_background_scale,
-                                      _relax_edges=_relax_edges)
-        if _background_scale is None:
-            fit = min((PANEL[i] - 2) / (required[i + 2] - required[i]) for i in (0, 1))
-            return framing_candidates(source, mask, head_box, protected_boxes, anchor, upper_body_box,
-                                      _background_scale=min(cover_scale, fit), _relax_edges=_relax_edges)
-        opposite = any(source_edge_cuts[i] and source_edge_cuts[i + 2] and resized[i] < PANEL[i] for i in (0, 1))
-        raise RenderError('SOURCE_EDGE_CONFLICT' if opposite else 'ORIGINAL_LAYOUT_CONFLICT',
-                          'Opposite source-edge cuts cannot both meet the canvas after the protected region is fitted.' if opposite else
-                          'The protected source region and existing source-edge cuts cannot share a valid panel transform.',
-                          'Keep the original subject pixels.', geometry)
-    complete = source_bbox if required is None else union(source_bbox, required)
-    bounds = crop_bounds(complete)
-    body_crop = not feasible(bounds)
-    if body_crop:
-        bounds = crop_bounds(required)
-    preferred = [(resized[0] - PANEL[0]) // 2,
-                 resized[1] - PANEL[1] if touches_bottom else (resized[1] - PANEL[1]) // 2]
-    if body_crop:
-        preferred[1] = round(required[1] * raster_scale[1] - 48)
-    if _background_scale is not None:
-        for i in (0, 1):
-            if _relax_edges and resized[i] < PANEL[i]:
-                center = (required[i] + required[i + 2]) * raster_scale[i] / 2
-                preferred[i] = max(bounds[i][0], min(bounds[i][1], round(center - PANEL[i] / 2)))
-                if source_edge_cuts[i + 2] and not source_edge_cuts[i] and bounds[i][0] <= resized[i] - PANEL[i] <= bounds[i][1]:
-                    preferred[i] = resized[i] - PANEL[i]
-                elif source_edge_cuts[i] and not source_edge_cuts[i + 2] and bounds[i][0] <= 0 <= bounds[i][1]:
-                    preferred[i] = 0
-            elif source_edge_cuts[i]:
-                preferred[i] = 0
-            elif source_edge_cuts[i + 2]:
-                preferred[i] = resized[i] - PANEL[i]
-            elif resized[i] < PANEL[i]:
-                edges = [offset for offset in (0, resized[i] - PANEL[i]) if bounds[i][0] <= offset <= bounds[i][1]]
-                if edges:
-                    center = (required[i] + required[i + 2]) * raster_scale[i] / 2
-                    preferred[i] = min(edges, key=lambda offset: abs(center - offset - PANEL[i] / 2))
-    axes = [list(dict.fromkeys((max(low, min(high, wanted)), low, high)))
-            for (low, high), wanted in zip(bounds, preferred)]
-    offsets = [(x, y) for x in axes[0] for y in axes[1]]
-    offsets.sort(key=lambda p: abs(p[0] - preferred[0]) + abs(p[1] - preferred[1]))
-    frames = []
-    for x, y in offsets:
-        frame = {
-            'uniform_scale': scale, 'raster_scale': raster_scale, 'resized': list(resized), 'crop_offset': [x, y],
-            'bottom_aligned': touches_bottom and y == resized[1] - PANEL[1],
-            'geometry': geometry, 'crop_candidates': len(offsets), 'body_crop': body_crop,
-            'layout_mode': 'full-bleed' if _background_scale is None else 'background-fill',
-            'photo_rect': [max(0, -x), max(0, -y), min(PANEL[0], resized[0] - x), min(PANEL[1], resized[1] - y)],
-            'source_edges': [edge_bbox[0] * raster_scale[0] <= x, edge_bbox[1] * raster_scale[1] <= y,
-                             edge_bbox[2] * raster_scale[0] >= x + PANEL[0], edge_bbox[3] * raster_scale[1] >= y + PANEL[1]],
-        }
-        if head_pixels is not None:
-            box = [head_pixels[i] * raster_scale[i % 2] - (x, y)[i % 2] for i in range(4)]
-            clearance = [box[0], box[1], PANEL[0] - box[2], PANEL[1] - box[3]]
-            margins = [min(panel_margin, head_pixels[0] * raster_scale[0]),
-                       min(panel_margin, head_pixels[1] * raster_scale[1]),
-                       min(panel_margin, (source.width - head_pixels[2]) * raster_scale[0]),
-                       min(panel_margin, (source.height - head_pixels[3]) * raster_scale[1])]
-            frame['head_crop_check'] = {
-                'head_box_source': head_pixels, 'head_box_panel': box,
-                'head_inside': all(c >= m - 1e-8 for c, m in zip(clearance, margins)),
-                'clearance_pixels': clearance, 'margin_pixels': min(margins), 'margins_pixels': margins,
-            }
-        frame['upper_body_check'] = {
-            'box_source': body_pixels,
-            'box_panel': [body_pixels[i] * raster_scale[i % 2] - (x, y)[i % 2] for i in range(4)],
-            'annotation_source': geometry['body_protection_source'],
-        }
-        frames.append(frame)
-    return frames
-
-
-def prepare_subject(source, mask, framing=None):
-    framing = dict(framing or framing_candidates(source, mask)[0])
-    resized = tuple(framing['resized'])
-    left, top = framing['crop_offset']
-    rect = framing.get('photo_rect', [0, 0, *PANEL])
-    crop = (left + rect[0], top + rect[1], left + rect[2], top + rect[3])
-    photo = Image.new('RGBA', PANEL)
-    alpha = Image.new('L', PANEL)
-    photo.paste(source.convert('RGB').resize(resized, Image.Resampling.LANCZOS).crop(crop), tuple(rect[:2]))
-    alpha.paste(mask.resize(resized, Image.Resampling.LANCZOS).crop(crop), tuple(rect[:2]))
+        raise RenderError('MASK_SIZE', 'Source and mask must have identical dimensions.')
+    if source.width * PANEL[1] != source.height * PANEL[0]:
+        raise RenderError('INVALID_CROP', 'The selected window must be 3:2.')
+    photo = source.resize(PANEL, Image.Resampling.LANCZOS).convert('RGBA')
+    alpha = mask.resize(PANEL, Image.Resampling.LANCZOS)
     bbox = alpha.getbbox()
-    if bbox is None or bbox[2] - bbox[0] < 120 or bbox[3] - bbox[1] < 200:
-        raise RenderError('SUBJECT_TOO_SMALL', 'The subject is too small after the fixed panel crop.')
+    edge_bbox = _edge_evidence_bbox(alpha)
+    if not bbox or not edge_bbox:
+        raise RenderError('EMPTY_MASK', 'The photo crop contains no selected foreground.')
     canonical = photo.crop(bbox)
     canonical.putalpha(alpha.crop(bbox))
-    panel_edges = (0, 0, *PANEL)
-    edge_bbox = _edge_evidence_bbox(alpha)
-    visible_edges = [edge_bbox is not None and edge_bbox[i] == panel_edges[i] for i in range(4)]
-    source_boundaries = (-left, -top, resized[0] - left, resized[1] - top)
-    original_cuts = framing.get('geometry', {}).get('source_edge_cuts')
-    if original_cuts is None:
-        original_bbox = _edge_evidence_bbox(mask)
-        original_cuts = [original_bbox is not None and original_bbox[i] == (0, 0, *source.size)[i] for i in range(4)]
-    framing['source_cut_edges'] = [visible_edges[i] and original_cuts[i] and source_boundaries[i] == panel_edges[i] for i in range(4)]
-    framing['crop_cut_edges'] = [visible_edges[i] and (source_boundaries[i] < panel_edges[i] if i < 2 else source_boundaries[i] > panel_edges[i]) for i in range(4)]
-    framing['source_edges'] = [o or c for o, c in zip(framing['source_cut_edges'], framing['crop_cut_edges'])]
-    return photo, alpha, canonical, bbox, framing
+    rect = [0, 0, *PANEL]
+    edges = [edge_bbox[i] == rect[i] for i in range(4)]
+    scale = PANEL[0] / source.width
+    transform = {
+        'layout_mode': 'full-bleed', 'photo_rect': rect, 'source_edges': edges,
+        'crop_offset': [0, 0], 'resized': list(PANEL), 'uniform_scale': scale,
+        'raster_scale': [scale, scale],
+        'geometry': {'source_size': list(source.size), 'panel_size': list(PANEL),
+                     'subject_bbox': list(mask.getbbox()), 'source_edge_cuts': edges},
+    }
+    def pixels(box, size):
+        return [v * size[i % 2] for i, v in enumerate(box)]
 
-
-def fill_photo_background(config, photo, transform, canonical, work, report):
-    rect = transform['photo_rect']
-    coverage = Image.new('L', PANEL)
-    coverage.paste(255, tuple(rect))
-    missing = PANEL[0] * PANEL[1] - (rect[2] - rect[0]) * (rect[3] - rect[1])
-    metadata = {'required': bool(missing), 'filled_pixels': missing,
-                'coverage_rect': list(rect), 'generated_foreground_used': False,
-                'source_pixels_unchanged': True, 'canonical_unchanged': True}
-    report['background'] = metadata
-    if not missing:
-        metadata.update({'method': 'not-required', 'image_generation_used': False})
-        report['image_generation_used'] = False
-        return photo
-    if 'prefer_side' in config.get('background', {}):
-        metadata['requested_prefer_side'] = config['background']['prefer_side']
-    import background_fill
-    coverage.save(work / 'background-coverage.png')
-    canonical_bytes = canonical.tobytes()
-    original = photo.convert('RGB')
-    try:
-        filled, provider_metadata = background_fill.fill_missing(original.copy(), coverage.copy(), work, config.get('background'))
-    except ValueError as exc:
-        metadata.update({'status': 'needs_background' if getattr(exc, 'code', None) == 'NEED_BACKGROUND' else 'failed',
-                         **getattr(exc, 'details', {})})
-        if metadata.get('request_image'):
-            metadata['reference_image'] = {'type': 'image', 'path': str(metadata['request_image']),
-                                           'relative_path': artifact_relative_path(metadata['request_image']),
-                                           'mime_type': 'image/png', 'width': PANEL[0], 'height': PANEL[1]}
-        raise RenderError(getattr(exc, 'code', 'BACKGROUND_FAILED'), getattr(exc, 'message', str(exc)),
-                          getattr(exc, 'remedy', 'Check the background provider or supply background.image.'),
-                          getattr(exc, 'details', {})) from exc
-    if not isinstance(filled, Image.Image) or filled.size != PANEL or filled.mode != 'RGB':
-        raise RenderError('BACKGROUND_OUTPUT_INVALID', 'The background provider must return an RGB image at the exact panel size.')
-    result = Image.composite(original, filled, coverage).convert('RGBA')
-    if canonical.tobytes() != canonical_bytes:
-        raise RenderError('CANONICAL_CHANGED', 'The canonical subject changed during background filling.')
-    metadata.update(provider_metadata)
-    metadata.update({'coverage_rect': list(rect), 'generated_foreground_used': False,
-                     'source_pixels_unchanged': True, 'canonical_unchanged': True})
-    report['image_generation_used'] = bool(metadata.get('image_generation_used'))
-    return result
+    if 'head_box' in config:
+        head = config['head_box']
+        box = pixels(head, PANEL)
+        transform['head_crop_check'] = {
+            'head_box_panel': box, 'head_box_source': pixels(head, source.size),
+            'clearance_pixels': [box[0], box[1], PANEL[0] - box[2], PANEL[1] - box[3]],
+        }
+    body = config.get('upper_body_box')
+    transform['upper_body_check'] = {
+        'box_source': pixels(body, source.size) if body else list(mask.getbbox()),
+        'box_panel': pixels(body, PANEL) if body else list(bbox),
+        'annotation_source': 'upper_body_box' if body else 'visible-alpha',
+    }
+    return photo, alpha, canonical, bbox, transform
 
 
 def _feather_floating_cuts(layer, edges, position):
@@ -740,10 +533,6 @@ def _feather_floating_cuts(layer, edges, position):
     result = layer.copy()
     result.putalpha(ImageChops.multiply(layer.getchannel('A'), ramp))
     return result, floating
-
-
-def _silhouette_area(alpha):
-    return sum(alpha.histogram()[128:])
 
 
 def _upper_seam_start_candidates(alpha, bbox, title_center_x, side):
@@ -833,6 +622,10 @@ def _lower_positions_for_loop(bbox, layer, edges, preferred_side=None, allow_shi
             xs = [orig, shift_left, center, low, shift_right, high] if orig_right_room >= 260 else [shift_left, orig, center, low, shift_right, high]
         else:
             xs = [orig, shift_right, center, high, shift_left, low] if orig_left_room >= 260 else [shift_right, orig, center, high, shift_left, low]
+        if edges[1] and edges[3] and h == PANEL[1]:
+            # Prefer a full-height close-up over a smaller cutout with a
+            # floating horizontal cut across the forehead.
+            xs += [0, CANVAS[0] - w] if preferred_side == 'right' else [CANVAS[0] - w, 0]
     xs = list(dict.fromkeys(xs))
     return [(x, y) for y in ys for x in xs]
 
@@ -842,12 +635,6 @@ def _route_dashed_loop_for_frame(
 ):
     """Jointly place the lower cutout and route the crisp single-loop red dashed thread."""
     edges = list(transform['source_edges'])
-    original_cuts = transform.get('geometry', {}).get('source_edge_cuts') or [False] * 4
-    rect = transform['photo_rect']
-    for i in range(4):
-        if original_cuts[i] and abs(bbox[i] - rect[i]) <= 1:
-            edges[i] = True
-
     title_cx = wc_layout['title']['center'][0]
     explicit_side = config.get('loop_side')
     attempts = 0
@@ -886,15 +673,22 @@ def _route_dashed_loop_for_frame(
             supplied_end = None
             if 'anchor' in config:
                 # Map source anchor onto lower layer
-                ax = config['anchor'][0] * transform['geometry']['source_size'][0] * transform['raster_scale'][0] - transform['crop_offset'][0]
-                ay = config['anchor'][1] * transform['geometry']['source_size'][1] * transform['raster_scale'][1] - transform['crop_offset'][1]
-                supplied_end = (pos[0] + (ax - bbox[0]) * real_ratio, pos[1] + (ay - bbox[1]) * real_ratio)
+                ax, ay = [config['anchor'][i] * PANEL[i] for i in (0, 1)]
+                supplied_end = (pos[0] + (ax - bbox[0]) * real_ratio,
+                                pos[1] + (ay - bbox[1]) * base_layer.height / canonical.height)
 
             for side in sides:
                 open_space = left_space if side == 'left' else right_space
                 if open_space < 90 and ratio > ratios[-1]:
                     continue
                 starts, y_min_bound = _upper_seam_start_candidates(alpha, bbox, title_cx, side)
+                if edges[1] and edges[3]:
+                    # At the seam the center of a close-up is often already
+                    # occupied by the lower face. Start at the visible edge.
+                    seam = alpha.crop((0, PANEL[1] - 1, PANEL[0], PANEL[1])).point(
+                        lambda value: 255 if value >= 128 else 0).getbbox()
+                    if seam:
+                        starts.insert(0, (seam[0] if side == 'left' else seam[2] - 1, PANEL[1]))
                 ends = _lower_contour_end_candidates(lower_alpha, pos, side, supplied_anchor=supplied_end)
                 for start in starts[:3]:
                     for end in ends[:4]:
@@ -923,193 +717,34 @@ def _route_dashed_loop_for_frame(
                       'Check mask cleanliness and head_box/upper_body_box annotations.')
 
 
-ADAPTIVE_TRIGGERS = ('NO_SAFE_LAYOUT', 'ORIGINAL_LAYOUT_CONFLICT', 'SOURCE_EDGE_CONFLICT',
-                     'WORDCLOUD_DOES_NOT_FIT', 'SUBJECT_TOO_SMALL')
-ADAPTIVE_BODY_FRACTIONS = (1.0, .84, .70, .58, .48, .40)
-
-
-def _build_candidate_frames(config, source, mask, adaptive=False):
-    width, height = source.size
-    subject = mask.getbbox()
-    head = config.get('head_box')
-    if head is not None:
-        region = (math.floor(head[0] * width), math.floor(head[1] * height),
-                  math.ceil(head[2] * width), math.ceil(head[3] * height))
-        if mask.crop(region).getbbox() is None:
-            head = None
-    body = config.get('upper_body_box') or [subject[0] / width, subject[1] / height,
-                                            subject[2] / width, subject[3] / height]
-    if head is not None:
-        body = [min(body[0], head[0]), min(body[1], head[1]), max(body[2], head[2]), max(body[3], head[3])]
-
-    entries, seen = [], set()
-
-    def add(frames, info_dict):
-        for frame in frames[:4]:
-            key = (frame['layout_mode'], round(frame['uniform_scale'], 6), tuple(frame['crop_offset']))
-            if key in seen:
-                continue
-            seen.add(key)
-            frame = dict(frame)
-            frame['adaptive'] = dict(info_dict)
-            entries.append(frame)
-
-    cover = max(PANEL[0] / width, PANEL[1] / height)
-    subj_h_cover = (subject[3] - subject[1]) * cover
-    subj_w_cover = (subject[2] - subject[0]) * cover
-
-    if not adaptive:
-        # Strict pass: check if subject is distant/small -> add portrait zoom candidate first if helpful,
-        # otherwise classic strict full-bleed / background-fill framing.
-        frames = framing_candidates(source, mask, head, config.get('protected_boxes'),
-                                    config.get('anchor'), config.get('upper_body_box'))
-        prefer_side = config.get('background', {}).get('prefer_side')
-        if prefer_side is not None and frames[0]['layout_mode'] == 'background-fill':
-            def side_priority(frame):
-                left, right = frame['photo_rect'][0], PANEL[0] - frame['photo_rect'][2]
-                preferred, opposite = (left, right) if prefer_side == 'left' else (right, left)
-                return preferred == 0, opposite
-            frames = sorted(frames, key=side_priority)
-        for f in frames:
-            f = dict(f)
-            f['adaptive'] = {'used': False}
-            entries.append(f)
-        return entries
-
-    # Adaptive pass: gradually relax upper_body_box bottom fraction, try zoom-in for distant subjects,
-    # and relax source edges as last resort (preferring full-bleed over background-fill).
-    for relaxed in (False, True):
-        for fraction in ADAPTIVE_BODY_FRACTIONS:
-            bottom = body[1] + (body[3] - body[1]) * fraction
-            if head is not None:
-                bottom = max(bottom, min(body[3], head[3] + (head[3] - head[1]) * .12))
-            box = [body[0], body[1], body[2], min(1.0, bottom)]
-            if box[3] <= box[1]:
-                continue
-            try:
-                frames = framing_candidates(source, mask, head, config.get('protected_boxes'),
-                                            config.get('anchor'), box, _relax_edges=relaxed)
-            except RenderError as exc:
-                if exc.code in ('SOURCE_EDGE_CONFLICT', 'ORIGINAL_LAYOUT_CONFLICT'):
-                    continue
-                raise
-            add(frames, {'used': True, 'body_fraction': fraction, 'upper_body_box_used': [round(v, 4) for v in box],
-                         'relaxed_edges': relaxed, 'zoomed_in': False})
-
-    # Distant / small subject zoom so the silhouette is large enough to hold the 91-word cloud cleanly
-    if subj_h_cover < 580 or subj_w_cover < 360:
-        for target_h in (680, 620, 740):
-            factor = max(1.15, target_h / max(1.0, subj_h_cover))
-            factor = min(factor, 8.0, 770 / max(1.0, subj_h_cover), 980 / max(1.0, subj_w_cover))
-            if factor <= 1.05:
-                continue
-            zoom = cover * factor
-            for fraction in (1.0, 0.72, 0.55):
-                bottom = body[1] + (body[3] - body[1]) * fraction
-                if head is not None:
-                    bottom = max(bottom, min(body[3], head[3] + (head[3] - head[1]) * .15))
-                box = [body[0], body[1], body[2], min(1.0, bottom)]
-                try:
-                    frames = framing_candidates(source, mask, head, config.get('protected_boxes'),
-                                                config.get('anchor'), box, _background_scale=zoom)
-                    add(frames, {'used': True, 'body_fraction': fraction, 'upper_body_box_used': [round(v, 4) for v in box],
-                                 'relaxed_edges': False, 'zoomed_in': True})
-                except RenderError as exc:
-                    if exc.code not in ('SOURCE_EDGE_CONFLICT', 'ORIGINAL_LAYOUT_CONFLICT'):
-                        raise
-
-    def full_bleed(frame):
-        return frame['photo_rect'] == [0, 0, *PANEL]
-
-    def coverage(frame):
-        rect = frame['photo_rect']
-        return (rect[2] - rect[0]) * (rect[3] - rect[1])
-
-    entries.sort(key=lambda frame: (not full_bleed(frame), frame['adaptive'].get('relaxed_edges', False), -coverage(frame)))
-    return entries
-
-
 def solve_composition(config, source, mask, report):
-    """Find best upper framing + silhouette word cloud + lower cutout + red dashed loop."""
+    """Lay out the shared crop once. Only the lower cutout can shrink for the loop."""
     connector.load_python_image_backend()
     templates = connector.load_templates(DASHED_TEMPLATES)
-    report['framing_attempts'] = []
-
-    def try_frames(frames, is_adaptive):
-        best_result = None
-        last_error = None
-        for frame in frames[:12]:
-            try:
-                photo, alpha, canonical, bbox, transform = prepare_subject(source, mask, frame)
-                area = _silhouette_area(alpha)
-                # Ensure silhouette is comfortably sized for 91 Chinese words (trigger adaptive zoom if too tiny)
-                if not is_adaptive and (area < 150000 or (bbox[3] - bbox[1]) < 420):
-                    raise RenderError('SUBJECT_TOO_SMALL', 'The subject silhouette is small for a dense 91-word cloud; zooming in via adaptive stage.')
-                head_panel = transform.get('head_crop_check', {}).get('head_box_panel')
-                try:
-                    wc_layout = wordcloud_layout.compute_wordcloud_layout(
-                        alpha, bbox, config['title'], config['words'],
-                        bold_font_path=FONT_BOLD, light_font_path=FONT_LIGHT,
-                        head_box_panel=head_panel,
-                    )
-                except ValueError as exc:
-                    raise RenderError('WORDCLOUD_DOES_NOT_FIT', str(exc)) from exc
-                if not is_adaptive and not wc_layout['all_fit']:
-                    raise RenderError('WORDCLOUD_DOES_NOT_FIT', 'Not all words fit at strict framing; trying adaptive framing.')
-                ratios = (1.0,) if not is_adaptive else (1.0, 0.90, 0.82, 0.74, 0.66, 0.58)
-                loop_res = _route_dashed_loop_for_frame(
-                    config, alpha, canonical, bbox, transform, wc_layout, templates, ratios=ratios,
-                )
-                report['framing_attempts'].append({
-                    'layout_mode': transform['layout_mode'],
-                    'crop_offset': transform['crop_offset'],
-                    'word_size': wc_layout['word_size'],
-                    'placed_words': wc_layout['placed_count'],
-                    'lower_scale_ratio': round(loop_res['lower_ratio'], 4),
-                    'result': 'passed',
-                    'adaptive': is_adaptive,
-                })
-                if is_adaptive:
-                    kind = 'full-bleed' if transform['photo_rect'] == [0, 0, *PANEL] else 'background-fill'
-                    if frame.get('adaptive', {}).get('zoomed_in'):
-                        kind = 'zoom-' + kind
-                    transform['layout_mode'] = 'adaptive-' + kind
-                return photo, alpha, canonical, bbox, transform, wc_layout, loop_res, frame.get('adaptive', {'used': is_adaptive})
-            except RenderError as exc:
-                if exc.code not in ADAPTIVE_TRIGGERS:
-                    raise
-                last_error = exc
-                report['framing_attempts'].append({
-                    'layout_mode': frame['layout_mode'],
-                    'crop_offset': frame['crop_offset'],
-                    'result': exc.code,
-                    'adaptive': is_adaptive,
-                })
-        raise last_error or RenderError('NO_SAFE_LAYOUT', 'No framing candidate succeeded.')
-
-    strict_error = None
+    photo, alpha, canonical, bbox, transform = prepare_subject(source, mask, config)
+    head_panel = transform.get('head_crop_check', {}).get('head_box_panel')
     try:
-        strict_frames = _build_candidate_frames(config, source, mask, adaptive=False)
-        res = try_frames(strict_frames, is_adaptive=False)
-        report['adaptive'] = {'used': False}
-        return res
-    except RenderError as exc:
-        if exc.code not in ADAPTIVE_TRIGGERS:
-            raise
-        strict_error = exc
-
-    adaptive_frames = _build_candidate_frames(config, source, mask, adaptive=True)
-    res = try_frames(adaptive_frames, is_adaptive=True)
-    adaptive_meta = dict(res[7])
-    adaptive_meta.update({
-        'used': True,
-        'trigger': strict_error.code,
-        'trigger_message': strict_error.message,
-        'lower_scale_ratio': round(res[6]['lower_ratio'], 4),
-        'floating_cut_edges_feathered': res[6]['floating_cuts'],
-    })
-    report['adaptive'] = adaptive_meta
-    return res
+        layout = wordcloud_layout.compute_wordcloud_layout(
+            alpha, bbox, config['title'], config['words'],
+            bold_font_path=FONT_BOLD, light_font_path=FONT_LIGHT,
+            head_box_panel=head_panel,
+        )
+    except ValueError as exc:
+        raise RenderError('WORDCLOUD_DOES_NOT_FIT', str(exc)) from exc
+    loop = _route_dashed_loop_for_frame(config, alpha, canonical, bbox, transform, layout, templates)
+    crop = report.get('portrait_crop', {})
+    adaptive = {
+        'used': crop.get('mode') == 'close-up' or loop['lower_ratio'] < 1,
+        'lower_scale_ratio': round(loop['lower_ratio'], 4),
+        'floating_cut_edges_feathered': loop['floating_cuts'],
+    }
+    report['adaptive'] = adaptive
+    report['framing_attempts'] = [{
+        'layout_mode': 'full-bleed', 'crop_offset': [0, 0], 'result': 'passed',
+        'word_size': layout['word_size'], 'placed_words': layout['placed_count'],
+        'lower_scale_ratio': adaptive['lower_scale_ratio'], 'adaptive': adaptive['used'],
+    }]
+    return photo, alpha, canonical, bbox, transform, layout, loop, adaptive
 
 
 def render(config, out, report):
@@ -1188,14 +823,15 @@ def render(config, out, report):
         check = transform['head_crop_check']
         lower_box = to_lower(check['head_box_panel'])
         clearance = [lower_box[0], lower_box[1] - PANEL[1], CANVAS[0] - lower_box[2], CANVAS[1] - lower_box[3]]
+        # Report any intentional close-up honestly. Do not reject a tight crop
+        # merely because the complete original head is taller than a panel.
+        entire = report['portrait_crop']['retained'].get('head_box', True)
         report['head_crop_check'] = {
-            **check, 'upper_head_inside': check['head_inside'],
+            **check, 'upper_head_inside': entire, 'head_inside': entire,
             'lower_head_box': lower_box, 'lower_clearance_pixels': clearance,
-            'lower_head_inside': all(c >= m - 1e-8 for c, m in zip(clearance, check.get('margins_pixels', [check['margin_pixels']] * 4))),
-            'annotation_source': 'Agent visual annotation; not semantic head detection',
+            'lower_head_inside': entire and min(clearance) >= -1e-8,
+            'annotation_source': 'visible portion of the original head annotation',
         }
-        if not (report['head_crop_check']['upper_head_inside'] and report['head_crop_check']['lower_head_inside']):
-            raise RenderError('HEAD_CROP_UNSUPPORTED', 'The annotated complete head would be clipped in one of the panels.')
 
     body = transform['upper_body_check']
     upper_box = body['box_panel']
@@ -1207,8 +843,7 @@ def render(config, out, report):
         'lower_inside': lower_box[0] >= -1e-8 and lower_box[1] >= PANEL[1] - 1e-8 and lower_box[2] <= CANVAS[0] + 1e-8 and lower_box[3] <= CANVAS[1] + 1e-8,
         'semantic_waist_detection': False,
     }
-    if not (report['upper_body_check']['upper_inside'] and report['upper_body_check']['lower_inside']):
-        raise RenderError('BODY_REGION_CLIPPED', 'The protected visible upper body would be clipped.')
+    report['upper_body_check']['original_box_retained'] = report['portrait_crop']['retained'].get('upper_body_box')
 
     report['canonical'] = {
         'bbox': list(bbox),
@@ -1217,8 +852,8 @@ def render(config, out, report):
         'created_once': True,
     }
 
-    # Request the host's image tool only if the upper panel has missing pixels.
-    photo = fill_photo_background(config, photo, transform, canonical, work, report)
+    report['background'] = {'method': 'source-crop', 'required': False, 'filled_pixels': 0,
+                            'image_generation_used': False, 'coverage_rect': [0, 0, *PANEL]}
     photo.save(work / 'upper-photo.png')
 
     # Lower warm ivory/New Year letterhead fiber paper
@@ -1307,16 +942,13 @@ def render(config, out, report):
 
     # Export final MP4 with exact bundled BGM + editorial motion layers + start/mid/end review sheets
     video_size = tuple(config['video_size'])
-    push_in = .022
-    if report['portrait_crop']['mode'] != 'unchanged':
-        heads = report.get('head_crop_check', {})
-        guarded = [heads['head_box_panel'], heads['lower_head_box']] if heads else [bbox]
-        for box in config.get('protected_boxes', []):
-            panel_box = [v * transform['resized'][i % 2] - transform['crop_offset'][i % 2]
-                         for i, v in enumerate(box)]
-            guarded.extend((panel_box, to_lower(panel_box)))
-        push_in = portrait_push_in(CANVAS, guarded)
-        report['portrait_crop']['end_zoom'] = 1 + push_in
+    heads = report.get('head_crop_check', {})
+    guarded = [heads['head_box_panel'], heads['lower_head_box']] if heads else [bbox]
+    for box in config.get('protected_boxes', []):
+        panel_box = [v * PANEL[i % 2] for i, v in enumerate(box)]
+        guarded.extend((panel_box, to_lower(panel_box)))
+    push_in = portrait_push_in(CANVAS, guarded)
+    report['portrait_crop']['end_zoom'] = 1 + push_in
     try:
         video_meta = video_export.export_video(
             upper_base_rgba=upper_base,
@@ -1408,7 +1040,7 @@ def render(config, out, report):
         'output_sha256': sha256(final_mp4),
         'visual_review_required': [
             'Chosen subject and props included cleanly by segmentation',
-            'Identity, anatomy, head and upper body of source retained without clipping',
+            'Face visible in both panels. Check close-ups for an intentional crop around the eyes, nose and mouth',
             'Center title 希望2027的我 and 91 blessing words fit cleanly inside the cream upper silhouette',
             'Red dashed loop curves smoothly on the open side of the lower panel and tucks cleanly into the lower cutout without crossing the face or hair',
             'Review work/review-sheet.jpg (Start / Mid / End) before publishing final.mp4',
@@ -1445,19 +1077,6 @@ def main():
         final_mp4 = render(config, out, report)
     except (RenderError, OSError, ValueError) as exc:
         (out / 'outputs' / 'final.mp4').unlink(missing_ok=True)
-        if getattr(exc, 'code', None) == 'NEED_BACKGROUND':
-            # Normal handoff to the host. A nonzero exit can prevent it from
-            # receiving the reference and resuming the video render.
-            report['status'] = 'needs_background'
-            report['next_action'] = 'generate_background_and_resume'
-            (out / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
-            print(json.dumps({
-                'status': report['status'], 'next_action': report['next_action'],
-                'report': str(out / 'report.json'), 'brief': report['brief'],
-                'background': report['background'], 'portrait_crop': report.get('portrait_crop'),
-                'visual_review': 'not_performed',
-            }, ensure_ascii=False))
-            return 0
         report['status'] = 'failed'
         report['error'] = {
             'code': getattr(exc, 'code', 'RENDER_FAILED'),
