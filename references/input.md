@@ -53,7 +53,7 @@ Agent 看原图后填写 JSON 数据，不要求用户手写，也不临时编�
 | 投放图片 | `sandbox_upload_files`；按工具 schema 提供 `files` 中的 `alias`、`target_path`。原图、遮罩及必要的背景生成结果都须取得可用沙箱路径。 |
 | 投放包 | `sandbox_upload_skills`；上传完整 Skill 包并使用返回的包路径。 |
 | 固定合成 | `sandbox_exec_command`；传 `command`，工作区根目录用 `cwd: "."`。 |
-| 外部背景生成 | `submit_gen_image` 或宿主现成编辑工具；按真实 schema 选择 Seedream 5.0 Pro，提供返回的参考图和提示词。不要推测参数名。 |
+| 外部背景生成 | 收到 `needs_background` 后，直接使用 `submit_gen_image` 或平台图片编辑工具，按工具实际选项选择 `seedream4.3`。模型名填在模型选择项，不能只写进提示词。 |
 | 查看与发布 | `sandbox_download_files`；查看时读取 `work/review-sheet.jpg`（及必要时的 `work/frame-end.png`），不发布内部图片；最终发布时将 `outputs/final.mp4` 加入 `publish_file_paths`（若要求同时列入读取列表则一并加入）。 |
 
 文件工具返回的 `hostpath` 属于该工具指定的环境。将其交给支持该来源的上传或编辑工具；只有上传结果确认可在沙箱访问后，才用于 `source`、`mask` 或 `background.image`。素材编号、alias、URL 和宿主路径都不能直接假设为沙箱本地路径。
@@ -88,12 +88,14 @@ python3 '<包路径>/scripts/render.py' --out '<工作区内本次输出目录>'
 
 固定内部画布为 1200×1600，上下各 1200×800。脚本先寻找能保留保护范围的原照片满幅取景。只有环境不足时，才等比放入受保护原图并补上方空缺。源图已有切口仍须贴对应画布边缘。背景生成不能补造身体或道具。
 
-背景配置字段（`provider`、`prefer_side`、`image`、`scene`、`model`、`timeout`、`base_url`）与两阶段续接机制与原版 `redthread-classic-simple` 完全一致：
+**补图是视频制作的内部步骤。** 不主动询问用户，不展示中间图。以 stdout 的 `status` 判断下一步，只有 `success` 才交付视频。
 
-- 不要将密钥写入 JSON 或命令。固定 API 从沙箱环境读取 `ARK_API_KEY`（兼容 `SEEDREAM_API_KEY`），模型读取 `background.model` / `REDTHREAD_SEEDREAM_MODEL` / `ARK_IMAGE_MODEL`。
-- 没有完整 API 配置时，stdout 返回 `status: needs_background`，退出码 `2`，包含 `background.request_image`、`background.reference_image`、`background.prompt`、`background.requested_model`（`Seedream 5.0 Pro`）和 `background.target_size`（`[1200, 800]`）。
-- 按顺序续接：读取内部参考图 → 调用宿主现成生图编辑工具选择 Seedream 5.0 Pro 生成一次（3:2，优先 1200×800 或同比例 2K）→ 上传结果至沙箱 → 在原 JSON 中增加 `"background":{"image":"<上传返回的真实路径>"}` 并保持 `--out` 与其余参数不变 → 重新执行同一固定命令。
-- 固定 helper 锁住有效原照片区域并覆回原像素，生成图仅贡献缺区背景，单侧完整缺区自动做低幅接缝色差修正。
+1. `needs_background` 的退出码为 `0`，`next_action` 为 `generate_background_and_resume`。读取 `background.reference_image` 对应的图片（也可用 `background.request_image`）和 `background.prompt`。按工具实际接口选择 `background.requested_model` 指定的 `seedream4.3`。
+2. 使用参考图编辑模式生成一张 3:2 横图，优先 1200×800 或同比例 2K。只补标色缺区。提交后跟进同一个任务，直到取得图片或明确失败。平台有强制交互时遵守平台要求，操作完成后继续本次任务。
+3. 上传成图，将可用沙箱路径写入 `background.image`，保留 `background.scene`、`background.prefer_side` 和其他原参数，沿用原输出目录立即运行同一命令。已有回图直接复用。模型不可用、工具失败或续接后仍缺图时，说明具体原因，不循环生成。
+4. 脚本将原照片像素放回原位，仅在缺口使用补图。若 `background.external_background_used` 为真，表示已采用平台回图，即便 `image_generation_used` 为假也无需再次生图。后续编码失败时保留原回图路径，或将本次已保存的 `work/background-generated.png` 填入 `background.image` 复用。成功后查看预览并交付最终视频。
+
+默认用平台图片工具，不需要用户提供密钥或部署 ID。已配置直连的环境可通过 `REDTHREAD_SEEDREAM43_ENDPOINT` 指定专用于 `seedream4.3` 的部署，并通过 `ARK_API_KEY` 或 `SEEDREAM_API_KEY` 提供密钥。此时脚本在同一次运行内完成补图，不再调用平台生图。勿把密钥放进 JSON 或命令。旧版通用模型配置不参与选模。
 
 ## 返回与检查
 

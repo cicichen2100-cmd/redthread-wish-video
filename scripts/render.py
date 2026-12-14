@@ -1217,7 +1217,7 @@ def render(config, out, report):
         'created_once': True,
     }
 
-    # Complete missing upper-panel background ONLY if required (two-stage Seedream 5.0 Pro flow)
+    # Request the host's image tool only if the upper panel has missing pixels.
     photo = fill_photo_background(config, photo, transform, canonical, work, report)
     photo.save(work / 'upper-photo.png')
 
@@ -1445,7 +1445,20 @@ def main():
         final_mp4 = render(config, out, report)
     except (RenderError, OSError, ValueError) as exc:
         (out / 'outputs' / 'final.mp4').unlink(missing_ok=True)
-        report['status'] = 'needs_background' if getattr(exc, 'code', None) == 'NEED_BACKGROUND' else 'failed'
+        if getattr(exc, 'code', None) == 'NEED_BACKGROUND':
+            # Normal handoff to the host. A nonzero exit can prevent it from
+            # receiving the reference and resuming the video render.
+            report['status'] = 'needs_background'
+            report['next_action'] = 'generate_background_and_resume'
+            (out / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+            print(json.dumps({
+                'status': report['status'], 'next_action': report['next_action'],
+                'report': str(out / 'report.json'), 'brief': report['brief'],
+                'background': report['background'], 'portrait_crop': report.get('portrait_crop'),
+                'visual_review': 'not_performed',
+            }, ensure_ascii=False))
+            return 0
+        report['status'] = 'failed'
         report['error'] = {
             'code': getattr(exc, 'code', 'RENDER_FAILED'),
             'message': getattr(exc, 'message', str(exc)),

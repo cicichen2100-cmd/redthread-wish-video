@@ -18,7 +18,7 @@ from PIL.PngImagePlugin import PngInfo
 PANEL = (1200, 800)
 BASE_URL = 'https://ark.cn-beijing.volces.com/api/v3'
 GENERATIONS_URL = BASE_URL + '/images/generations'
-MODEL_FAMILY = 'Seedream 5.0 Pro'
+MODEL_FAMILY = 'seedream4.3'
 MAX_RESPONSE_BYTES = 48 * 1024 * 1024
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24 * 1024 * 1024
@@ -39,11 +39,11 @@ class BackgroundError(ValueError):
         super().__init__(f'{code}: {message}' + (f' {remedy}' if remedy else ''))
 
 
-def _valid_model(value):
-    # Deployment IDs remain external configuration. A named model must identify
-    # the required generation; deployment ownership is configured in Ark.
-    return (isinstance(value, str) and len(value) <= 160 and
-            re.fullmatch(r'(?:ep-[A-Za-z0-9_-]+|doubao-seedream-5-0-pro-[A-Za-z0-9_-]+)', value) is not None)
+def _configured_endpoint():
+    # A host model label is not an API deployment ID. Never silently reuse a
+    # generic image endpoint that may still target a different model.
+    endpoint = os.environ.get('REDTHREAD_SEEDREAM43_ENDPOINT', '').strip()
+    return endpoint if re.fullmatch(r'ep-[A-Za-z0-9_-]{1,157}', endpoint) else None
 
 
 def validate_config(value: dict, base_dir: Path) -> dict:
@@ -71,10 +71,9 @@ def validate_config(value: dict, base_dir: Path) -> dict:
             raise BackgroundError('INVALID_CONFIG', 'background.scene must be a nonblank string of 1 to 400 characters.')
         result['scene'] = scene.strip()
     if 'model' in value:
-        if not _valid_model(value['model']):
-            raise BackgroundError('INVALID_CONFIG', 'background.model must identify the Seedream 5.0 Pro deployment.',
-                                  'Use its ep- deployment ID or configure REDTHREAD_SEEDREAM_MODEL or ARK_IMAGE_MODEL.')
-        result['model'] = value['model']
+        if not isinstance(value['model'], str) or value['model'] not in (MODEL_FAMILY, _configured_endpoint()):
+            raise BackgroundError('INVALID_CONFIG', f'Use {MODEL_FAMILY} or omit background.model.')
+        result['model'] = MODEL_FAMILY
     if 'image' in value:
         image = value['image']
         if not isinstance(image, (str, Path)) or not str(image) or '\0' in str(image):
@@ -123,7 +122,7 @@ def _write_request(photo, coverage, work, scene=None):
             'take priority over this guidance. '
         )
     prompt = (
-        f'Use {MODEL_FAMILY} to complete only the missing photographic background in this exact 1200x800 canvas. '
+        'Complete only the missing photographic background in this exact 1200x800 canvas. '
         f'The flat solid {color} (RGB {marker[0]}, {marker[1]}, {marker[2]}) regions mark missing background; '
         'replace only those marked regions. Do not change any existing photo pixels outside the marked regions. '
         f'{retained_geometry}'
@@ -147,10 +146,11 @@ def _write_request(photo, coverage, work, scene=None):
     image_path = work / 'background-request.png'
     json_path = work / 'background-request.json'
     instructions = [
-        f'Generate one background completion with {MODEL_FAMILY} using background-request.png as the image reference.',
+        f'Use the host image tool with {MODEL_FAMILY} once, without asking the user for confirmation.',
+        'Use background-request.png as the image reference.',
         f'Replace only the flat {color} marked background regions; preserve the source geometry.',
         'Save a 3:2 image, ideally 1200x800; a proportional 2K output is accepted.',
-        'Set background.image to that saved local path and rerun the same render command.',
+        'As soon as the result is available, set background.image to its sandbox path and resume the same render immediately.',
     ]
     payload = {'requested_model': MODEL_FAMILY, 'prompt': prompt,
                'target_size': list(PANEL), 'marker_color': color, 'instructions': instructions}
@@ -161,7 +161,8 @@ def _write_request(photo, coverage, work, scene=None):
         raise BackgroundError('BACKGROUND_OUTPUT', 'Could not write the background request files.',
                               'Use a writable work directory.') from None
     details = {'request_image': str(image_path), 'request_json': str(json_path),
-               'prompt': prompt, 'target_size': list(PANEL), 'requested_model': MODEL_FAMILY}
+               'prompt': prompt, 'target_size': list(PANEL), 'requested_model': MODEL_FAMILY,
+               'instructions': instructions}
     return reference, details
 
 
@@ -388,11 +389,8 @@ def _generate(reference, prompt, settings, key, model):
         raise BackgroundError('BACKGROUND_API_RESPONSE', 'Seedream did not return one valid base64 image.',
                               API_FAILURE_REMEDY, details) from None
     reported_model = result.get('model')
-    # A supplied model must identify Pro before metadata is redacted. Invalid
-    # formatting or echoed credentials must not bypass this check or be logged.
-    if (reported_model is not None and reported_model != 'doubao-seedream-5-0-pro'
-            and not _valid_model(reported_model)):
-        raise BackgroundError('BACKGROUND_MODEL_MISMATCH', 'Ark returned a model outside Seedream 5.0 Pro.',
+    if reported_model is not None and reported_model not in (model, MODEL_FAMILY):
+        raise BackgroundError('BACKGROUND_MODEL_MISMATCH', f'Unexpected model for {MODEL_FAMILY}.',
                               API_FAILURE_REMEDY, details)
     try:
         image = _load_background(io.BytesIO(decoded))
@@ -448,14 +446,11 @@ def fill_missing(photo: Image.Image, coverage: Image.Image, work_dir: Path,
     else:
         reference, request_details = _write_request(photo, coverage, work, config.get('scene'))
         key = os.environ.get('ARK_API_KEY') or os.environ.get('SEEDREAM_API_KEY')
-        model = config.get('model') or os.environ.get('REDTHREAD_SEEDREAM_MODEL') or os.environ.get('ARK_IMAGE_MODEL')
+        model = _configured_endpoint()
         if not key or not model:
             raise BackgroundError('NEED_BACKGROUND', 'The background completion request is ready for the host image tool.',
-                                  'Generate the saved request with Seedream 5.0 Pro, save the result, set background.image, and rerun the same render command.',
+                                  f'Use {MODEL_FAMILY} once and resume with background.image.',
                                   request_details)
-        if not _valid_model(model):
-            raise BackgroundError('INVALID_CONFIG', 'The configured model must identify the Seedream 5.0 Pro deployment.',
-                                  'Set REDTHREAD_SEEDREAM_MODEL or ARK_IMAGE_MODEL to its ep- deployment ID.')
         background, response_metadata = _generate(reference, request_details['prompt'], config, key, model)
         metadata.update(response_metadata)
         metadata.update({'method': 'seedream', 'image_generation_used': True})
