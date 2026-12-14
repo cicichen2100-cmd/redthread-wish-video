@@ -21,7 +21,8 @@ Agent 看原图后填写 JSON 数据，不要求用户手写，也不临时编�
 | `glow` | 默认省略 | 可选 `#RRGGBB` 剪影外发光；默认关闭以保持参考视频干净剪影边缘。 |
 | `loop_side` | 默认省略 | 可选 `"left"` 或 `"right"`；默认自动优先选择左侧开放留白区（同参考视频），左侧空间不足时自动切右侧。 |
 | `video_size` | 默认省略 | 可选 3:4 偶数分辨率 `[width, height]`，默认 `[1080, 1440]`（也支持 `[720, 960]`、`[1200, 1600]`）。 |
-| `fireworks` | 默认省略 | 布尔值，默认 `true`，在视频尾声（约 16.45s–19.45s）于上方剪影后方的空白背景处绽放克制的暖金新年烟花；仅用户明确不要烟花时传 `false`。 |
+| `fireworks` | 默认省略 | 布尔值，默认 `true`，在视频中后段及尾声开启暖光浮尘与全屏新年烟花特效；仅用户明确不要烟花时传 `false`。 |
+| `fireworks_style` | 默认省略 | 全屏烟花视觉风格，可选 `"handdrawn-foil"`（默认，A+D 手绘蜡笔拼贴烟花 + 烫金星芒与金箔碎）、`"handdrawn"`（仅手绘蜡笔烟花）、`"foil"`（仅烫金星芒与金箔碎）或 `"none"`（关闭）。 |
 | `anchor` | 默认省略 | 由脚本自动沿下方人物外侧轮廓选点。仅用户明确指定红虚线收口点时填写 `[x, y]`。 |
 | `seed` | 可选 | 整数，默认 `29`，用于复现，不用于循环尝试。 |
 | `background` | 可选 | [背景补全配置](#背景补全)。只有上方缺少环境时才使用。 |
@@ -93,6 +94,7 @@ python3 '<包路径>/scripts/render.py' --out '<工作区内本次输出目录>'
 | `review` | 内部审图路径：`sheet_path` / `sheet_relative_path`（首/中/尾三联图 `work/review-sheet.jpg`）以及 `frame_start`、`frame_mid`、`frame_end`。仅用于私下视觉验收，严禁发布。 |
 | `wordcloud` | 主标题、字号、行数、成功排入词数（默认 91/91）、首尾弹出词及时间区间（1.292s–17.667s）。 |
 | `connector` | 红虚线模板 ID、所在侧（`left`/`right`）、起止点与碰撞像素（必为 `0`）。 |
+| `fireworks` | 全屏烟花启用状态、`style`、上下两区手绘烟花绽放点数量/坐标/时间及烫金星芒数量。 |
 | `checks` | 字形覆盖、主体 alpha 复用、词云容纳、音频流存在性、头部与上半身检查结果。 |
 | `composition` | 取景模式、下方位置与 `adaptive` 状态。 |
 | `visual_review: not_performed` | Agent 仍须私下查看 `review.sheet_relative_path` 完成视觉检查。 |

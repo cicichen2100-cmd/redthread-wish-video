@@ -119,7 +119,7 @@ def validate_config(data, base_dir):
         'source', 'mask', 'head_box', 'upper_body_box', 'protected_boxes',
         'title', 'words', 'english', 'japanese',
         'theme', 'accent', 'word_color', 'connector_color', 'silhouette', 'glow',
-        'loop_side', 'video_size', 'fireworks', 'seed', 'anchor', 'subject_point',
+        'loop_side', 'video_size', 'fireworks', 'fireworks_style', 'seed', 'anchor', 'subject_point',
         'segmentation', 'background',
     }
     unknown = set(data) - allowed_fields
@@ -206,6 +206,12 @@ def validate_config(data, base_dir):
             raise RenderError('INVALID_CONFIG', 'fireworks must be a boolean (true or false).')
     else:
         data['fireworks'] = True
+
+    if 'fireworks_style' in data and data['fireworks_style'] is not None:
+        if data['fireworks_style'] not in ('handdrawn-foil', 'handdrawn', 'foil', 'none'):
+            raise RenderError('INVALID_CONFIG', 'fireworks_style must be one of handdrawn-foil, handdrawn, foil, none.')
+    else:
+        data['fireworks_style'] = 'handdrawn-foil' if data['fireworks'] else 'none'
 
     if not isinstance(data.get('seed', 29), int) or isinstance(data.get('seed'), bool):
         raise RenderError('INVALID_CONFIG', 'seed must be an integer.')
@@ -764,14 +770,17 @@ def _lower_positions_for_loop(bbox, layer, edges, preferred_side=None, allow_shi
         if low > high:
             low = high = (CANVAS[0] - w) // 2
         orig = max(low, min(high, bbox[0]))
-        # Reference shifts lower cutout slightly right (leaving ~240–380px open paper on the LEFT)
-        shift_right = max(low, min(high, max(orig + 120, round(CANVAS[0] - w - max(40, (CANVAS[0] - w) * 0.18)))))
-        shift_left = max(low, min(high, min(orig - 120, round(max(40, (CANVAS[0] - w) * 0.18)))))
+        orig_left_room = orig
+        orig_right_room = CANVAS[0] - (orig + w)
+        # Prefer vertical alignment with upper silhouette (orig) when open margin is already generous (>=260px),
+        # otherwise gently shift right/left to give the red dashed loop comfortable open paper.
+        shift_right = max(low, min(high, max(orig + 120, round(CANVAS[0] - w - max(40, (CANVAS[0] - w) * 0.22)))))
+        shift_left = max(low, min(high, min(orig - 120, round(max(40, (CANVAS[0] - w) * 0.22)))))
         center = (low + high) // 2
         if preferred_side == 'right':
-            xs = [shift_left, orig, center, low, shift_right, high]
+            xs = [orig, shift_left, center, low, shift_right, high] if orig_right_room >= 260 else [shift_left, orig, center, low, shift_right, high]
         else:
-            xs = [shift_right, orig, center, high, shift_left, low]
+            xs = [orig, shift_right, center, high, shift_left, low] if orig_left_room >= 260 else [shift_right, orig, center, high, shift_left, low]
     xs = list(dict.fromkeys(xs))
     return [(x, y) for y in ys for x in xs]
 
@@ -1163,15 +1172,13 @@ def render(config, out, report):
     texture = paper.recolor(paper.cover_crop(Image.open(PAPER), *PANEL), paper.parse_color(paper_theme))
     texture.save(work / 'paper.png')
 
-    # Compose static base canvas (Frame 0: upper photo + cream silhouette + bold center title + lower paper + red dashed loop + lower cutout)
-    base_canvas = Image.new('RGBA', CANVAS)
-    base_canvas.alpha_composite(photo, (0, 0))
-    base_canvas.paste(texture, (0, PANEL[1]))
-
+    # Compose upper panel base (100% opaque cream silhouette + crisp center title from Frame 0!)
+    upper_base = Image.new('RGBA', PANEL)
+    upper_base.alpha_composite(photo, (0, 0))
     if glow_color:
         glow = Image.new('RGBA', PANEL, glow_color)
         glow.putalpha(alpha.filter(ImageFilter.GaussianBlur(8)).point(lambda p: round(p * .3)))
-        base_canvas.alpha_composite(glow, (0, 0))
+        upper_base.alpha_composite(glow, (0, 0))
 
     cream = Image.new('RGBA', canonical.size, silhouette_color)
     cream.putalpha(canonical.getchannel('A'))
@@ -1181,14 +1188,12 @@ def render(config, out, report):
         lower_rgb_verified = saved_lower.convert('RGB').tobytes() == lower_layer.convert('RGB').tobytes()
         lower_rgba_verified = saved_lower.convert('RGBA').tobytes() == lower_layer.tobytes()
 
-    base_canvas.alpha_composite(cream, (bbox[0], bbox[1]))
+    upper_base.alpha_composite(cream, (bbox[0], bbox[1]))
 
-    # Render crisp dashed red loop UNDER the lower cutout so endpoint tucks cleanly behind shoulder
+    # Render crisp dashed red loop (stitched progressively at opening, then locked under lower cutout)
     stroke = Image.new('RGBA', CANVAS, connector_color)
     stroke.putalpha(route['alpha'])
     stroke.save(work / 'connector.png')
-    base_canvas.alpha_composite(stroke, (0, 0))
-    base_canvas.alpha_composite(lower_layer, lower_pos)
 
     # Render static center title + timed 91-word pop-in patches clipped strictly to upper_alpha
     title_layer, events = wordcloud_layout.build_render_layers(
@@ -1196,22 +1201,44 @@ def render(config, out, report):
         bold_font_path=FONT_BOLD, light_font_path=FONT_LIGHT,
         fps=fps, duration=duration, start_time=start_time, end_time=end_time,
     )
-    base_canvas.alpha_composite(title_layer, (0, 0))
+    upper_base.alpha_composite(title_layer, (0, 0))
 
-    # Plan restrained editorial New Year fireworks behind upper silhouette (final ~3s)
-    firework_bursts = (
-        fireworks.plan_fireworks(photo.convert('RGB'), alpha, seed=config['seed'], duration=duration)
-        if config.get('fireworks', True)
-        else []
+    # Plan full-screen editorial A+D New Year fireworks (upper sky + lower paper, avoiding subjects & red loop)
+    fw_enabled = bool(config.get('fireworks', True)) and config.get('fireworks_style', 'handdrawn-foil') != 'none'
+    firework_plan = (
+        fireworks.plan_fullscreen_fireworks(
+            alpha, lower_layer.getchannel('A'), lower_pos,
+            connector_alpha=route['alpha'],
+            upper_photo=photo,
+            seed=config['seed'], duration=duration,
+            style=config.get('fireworks_style', 'handdrawn-foil'),
+        )
+        if fw_enabled
+        else None
     )
 
-    # Export final MP4 with exact bundled BGM + generate start/mid/end review sheets
+    # Export final MP4 with exact bundled BGM + 5 editorial motion layers + start/mid/end review sheets
     video_size = tuple(config['video_size'])
     try:
         video_meta = video_export.export_video(
-            base_canvas, events, BGM, final_mp4, work,
-            fps=fps, duration=duration, video_size=video_size,
-            firework_bursts=firework_bursts, upper_alpha=alpha,
+            upper_base_rgba=upper_base,
+            paper_rgba=texture.convert('RGBA'),
+            lower_layer=lower_layer,
+            lower_pos=lower_pos,
+            connector_rgba=stroke,
+            connector_points=route['points'],
+            connector_color=connector_color,
+            connector_meta=route,
+            upper_alpha=alpha,
+            events=events,
+            bgm_path=BGM,
+            output_mp4=final_mp4,
+            work_dir=work,
+            fps=fps,
+            duration=duration,
+            video_size=video_size,
+            firework_plan=firework_plan,
+            seed=config['seed'],
         )
     except Exception as exc:
         raise RenderError('VIDEO_EXPORT_FAILED', str(exc), 'Check ffmpeg availability and writable output directory.') from exc
@@ -1230,18 +1257,13 @@ def render(config, out, report):
         'lower_rgb_matches_canonical': lower_rgb_verified,
         'lower_layer_rgba_matches_canonical': lower_rgba_verified,
         'fireworks': {
-            'enabled': bool(config.get('fireworks', True)),
-            'burst_count': len(firework_bursts),
+            'enabled': fw_enabled,
+            'style': firework_plan['style'] if firework_plan else 'none',
+            'burst_count': len(firework_plan['bursts']) if firework_plan else 0,
+            'star_count': len(firework_plan['stars']) if firework_plan else 0,
             'bursts': [
-                {
-                    'id': b['id'],
-                    'center': b['center'],
-                    't_start': b['t_start'],
-                    't_end': b['t_end'],
-                    'radius': b['radius'],
-                    'palette': b['palette']['name'],
-                }
-                for b in firework_bursts
+                {'id': b['id'], 'center': b['center'], 'zone': b['zone'], 't_start': b['t_start'], 't_end': b['t_end']}
+                for b in (firework_plan['bursts'] if firework_plan else [])
             ],
         },
         'wordcloud': {
@@ -1298,7 +1320,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     report = {
         'status': 'failed',
-        'renderer': 'redthread-classic-simple',
+        'renderer': 'redthread-wish-video',
         'image_generation_used': False,
         'runtime': {'python': platform.python_version(), 'pillow': PILLOW_VERSION},
         'visual_review': 'not_performed',
