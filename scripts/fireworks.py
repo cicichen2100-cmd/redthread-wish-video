@@ -119,6 +119,7 @@ def plan_fullscreen_fireworks(
     lower_pos: tuple[int, int],
     connector_alpha: Image.Image | None = None,
     upper_photo: Image.Image | None = None,
+    extra_avoid_lower: Image.Image | None = None,
     seed: int = 29,
     duration: float = 19.5,
     style: str = 'handdrawn-foil',
@@ -133,11 +134,15 @@ def plan_fullscreen_fireworks(
     subj_mask.paste(lower_alpha.point(lambda v: 255 if v >= 32 else 0), lower_pos)
     open_full = ImageChops.invert(subj_mask)
 
-    # For placement scoring in lower panel, also keep generous distance from the red dashed loop
+    # For placement scoring in lower panel, also keep generous distance from red dashed loop & letterhead ornaments
     place_avoid = subj_mask.copy()
     if connector_alpha is not None:
         conn_dilated = connector_alpha.point(lambda v: 255 if v >= 24 else 0).filter(ImageFilter.MaxFilter(25))
         place_avoid = ImageChops.lighter(place_avoid, conn_dilated)
+    if extra_avoid_lower is not None:
+        deco_full = Image.new('L', (cw, ch), 0)
+        deco_full.paste(extra_avoid_lower.point(lambda v: 255 if v >= 24 else 0).filter(ImageFilter.MaxFilter(15)), (0, ph))
+        place_avoid = ImageChops.lighter(place_avoid, deco_full)
     place_open = ImageChops.invert(place_avoid)
 
     up_cands = _scan_zone_pockets(place_open, 105, int(ph * 0.62), 115, cw - 115, 130, 48, ph * 0.27)
@@ -183,7 +188,7 @@ def plan_fullscreen_fireworks(
 
     # Foil-stamped editorial starbursts (D) placed cleanly near open sky & lower paper corners
     up_star_cands = _scan_zone_pockets(open_full, 85, int(ph * 0.65), 80, cw - 80, 68, 28, ph * 0.30)
-    lo_star_cands = _scan_zone_pockets(place_open, ph + 65, ch - 85, 80, cw - 80, 68, 28, ph + ph * 0.42)
+    lo_star_cands = _scan_zone_pockets(place_open, ph + 75, ch - 85, 85, cw - 85, 68, 28, ph + ph * 0.45)
     up_star_pts = _pick_spaced(up_star_cands, 5, min_dist=135, min_dy=24, canvas_w=cw)
     lo_star_pts = _pick_spaced(lo_star_cands, 4, min_dist=150, min_dy=30, canvas_w=cw)
 

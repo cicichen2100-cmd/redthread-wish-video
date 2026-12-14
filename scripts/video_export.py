@@ -13,6 +13,7 @@ from typing import Any
 from PIL import Image, ImageChops, ImageDraw
 
 import fireworks
+import letterhead
 import render_connector as connector
 
 
@@ -187,6 +188,8 @@ def export_video(
     duration: float = 19.5,
     video_size: tuple[int, int] = (1080, 1440),
     firework_plan: dict[str, Any] | None = None,
+    lanterns: list[dict[str, Any]] | None = None,
+    gold_seam: bool = False,
     seed: int = 29,
 ) -> dict[str, Any]:
     """Render 19.5s 24fps MP4 with opening stitch-in, letterpress pops, unified breathing, shimmer & full-screen A+D fireworks."""
@@ -208,6 +211,7 @@ def export_video(
     subj_full.paste(upper_alpha.convert('L'), (0, 0))
     subj_full.paste(lower_layer.getchannel('A'), lower_pos)
     inv_full_mask = ImageChops.invert(subj_full)
+    inv_lower_mask = inv_full_mask.crop((0, ph, cw, ph * 2))
 
     # Pre-compose settled lower panel (paper + red dashed loop + lower cutout, 100% opaque from Frame 0!)
     lower_settled = Image.new('RGBA', (cw, ph))
@@ -312,7 +316,10 @@ def export_video(
 
                 if fi < stitch_end_frame:
                     # Opening 0.04s -> 1.24s: red dashed thread stitches smoothly into lower person's shoulder
-                    canvas.paste(paper_rgba, (0, ph))
+                    lo_cur = paper_rgba.copy()
+                    if lanterns:
+                        letterhead.composite_swaying_lanterns(lo_cur, lanterns, t)
+                    canvas.paste(lo_cur, (0, ph))
                     p_th = max(0.0, min(1.0, (t - 0.04) / 1.20))
                     eased_th = 1.0 - (1.0 - p_th) ** 1.7
                     partial = _render_partial_dashed(
@@ -326,7 +333,15 @@ def export_video(
                     canvas.alpha_composite(partial, (0, 0))
                     canvas.alpha_composite(lower_layer, lower_pos)
                 else:
-                    canvas.paste(lower_settled, (0, ph))
+                    if lanterns:
+                        lo_cur = lower_settled.copy()
+                        letterhead.composite_swaying_lanterns(lo_cur, lanterns, t, inv_mask=inv_lower_mask)
+                        canvas.paste(lo_cur, (0, ph))
+                    else:
+                        canvas.paste(lower_settled, (0, ph))
+
+                if gold_seam:
+                    ImageDraw.Draw(canvas).line([(0, ph), (cw, ph)], fill=(214, 168, 86, 175), width=2)
 
                 # --- 4. Full-screen warm light dust (9.5s+) & A+D editorial fireworks finale (16.3s+) ---
                 if firework_plan is not None:
@@ -417,6 +432,7 @@ def export_video(
             'letterpress-4frame-word-pop',
             'unified-canvas-camera-breath-and-film-grain',
             'completion-silhouette-shimmer-and-warm-dust',
+            *(('letterhead-swaying-lanterns',) if lanterns else ()),
             f"fullscreen-fireworks:{firework_plan['style']}" if firework_plan else 'fullscreen-fireworks:disabled',
         ],
         'review_frames': {

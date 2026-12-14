@@ -23,6 +23,7 @@ except ImportError:
 
 import check_font_glyphs as glyphs
 import fireworks
+import letterhead
 import recolor_theme_paper as paper
 import render_connector as connector
 import video_export
@@ -42,6 +43,7 @@ DEFAULT_VIDEO_SIZE = (1080, 1440)
 EDGE_ALPHA_THRESHOLD = 5
 
 DEFAULT_PAPER_THEME = '#EDE5D3'
+DEFAULT_LETTERHEAD_THEME = '#F0E1C6'
 DEFAULT_SILHOUETTE = '#FCF4E0'
 DEFAULT_TITLE_COLOR = '#7E1E16'
 DEFAULT_WORD_COLOR = '#8E3C34'
@@ -118,7 +120,7 @@ def validate_config(data, base_dir):
     allowed_fields = {
         'source', 'mask', 'head_box', 'upper_body_box', 'protected_boxes',
         'title', 'words', 'english', 'japanese',
-        'theme', 'accent', 'word_color', 'connector_color', 'silhouette', 'glow',
+        'theme', 'paper_style', 'accent', 'word_color', 'connector_color', 'silhouette', 'glow',
         'loop_side', 'video_size', 'fireworks', 'fireworks_style', 'seed', 'anchor', 'subject_point',
         'segmentation', 'background',
     }
@@ -184,6 +186,12 @@ def validate_config(data, base_dir):
             data[field] = _validate_hex(data[field], field)
         elif field in data:
             data.pop(field)
+
+    if 'paper_style' in data and data['paper_style'] is not None:
+        if data['paper_style'] not in ('letterhead', 'classic'):
+            raise RenderError('INVALID_CONFIG', 'paper_style must be "letterhead" or "classic".')
+    else:
+        data['paper_style'] = 'letterhead'
 
     if 'loop_side' in data and data['loop_side'] is not None:
         if data['loop_side'] not in ('left', 'right'):
@@ -1077,8 +1085,9 @@ def render(config, out, report):
         raise RenderError('DEPENDENCY_MISSING', 'ffmpeg is required to export the final MP4 video with BGM.',
                           'Install ffmpeg in the sandbox environment.')
 
-    check_font_coverage(FONT_BOLD, [config['title']])
-    check_font_coverage(FONT_LIGHT, config['words'])
+    paper_style = config.get('paper_style', 'letterhead')
+    check_font_coverage(FONT_BOLD, [config['title']] + (['2027'] if paper_style == 'letterhead' else []))
+    check_font_coverage(FONT_LIGHT, list(config['words']) + (['岁岁常欢愉'] if paper_style == 'letterhead' else []))
     report['glyph_coverage'] = 'passed'
 
     try:
@@ -1100,7 +1109,8 @@ def render(config, out, report):
     start_time = float(timing.get('start_time', 1.292))
     end_time = float(timing.get('end_time', 17.667))
 
-    paper_theme = config.get('theme', default_colors.get('paper', DEFAULT_PAPER_THEME))
+    default_paper_hex = DEFAULT_LETTERHEAD_THEME if paper_style == 'letterhead' else default_colors.get('paper', DEFAULT_PAPER_THEME)
+    paper_theme = config.get('theme', default_paper_hex)
     silhouette_color = config.get('silhouette', default_colors.get('silhouette', DEFAULT_SILHOUETTE))
     title_color = config.get('accent', default_colors.get('title', DEFAULT_TITLE_COLOR))
     word_color = config.get('word_color', default_colors.get('word', DEFAULT_WORD_COLOR))
@@ -1167,14 +1177,18 @@ def render(config, out, report):
     photo = fill_photo_background(config, photo, transform, canonical, work, report)
     photo.save(work / 'upper-photo.png')
 
-    # Lower warm ivory fiber paper
+    # Lower warm ivory/New Year letterhead fiber paper
     paper.load_python_image_backend()
     texture = paper.recolor(paper.cover_crop(Image.open(PAPER), *PANEL), paper.parse_color(paper_theme))
-    texture.save(work / 'paper.png')
 
     # Compose upper panel base (100% opaque cream silhouette + crisp center title from Frame 0!)
     upper_base = Image.new('RGBA', PANEL)
     upper_base.alpha_composite(photo, (0, 0))
+    if paper_style == 'letterhead':
+        # Subtle warm festive dusk harmony on background sky only (never tinting cream silhouette or words)
+        warm_veil = Image.new('RGBA', PANEL, (255, 198, 134, 13))
+        warm_veil.putalpha(ImageChops.multiply(warm_veil.getchannel('A'), ImageChops.invert(alpha)))
+        upper_base = Image.alpha_composite(upper_base, warm_veil)
     if glow_color:
         glow = Image.new('RGBA', PANEL, glow_color)
         glow.putalpha(alpha.filter(ImageFilter.GaussianBlur(8)).point(lambda p: round(p * .3)))
@@ -1195,6 +1209,35 @@ def render(config, out, report):
     stroke.putalpha(route['alpha'])
     stroke.save(work / 'connector.png')
 
+    # Build Option-4 New Year letterhead ornaments & subtle optical edge integration (or classic plain paper)
+    if paper_style == 'letterhead':
+        lh_info = letterhead.build_letterhead_paper(
+            texture,
+            lower_layer.getchannel('A'),
+            (lower_pos[0], lower_pos[1] - PANEL[1]),
+            route['alpha'].crop((0, PANEL[1], CANVAS[0], CANVAS[1])),
+            open_side=route['side'],
+            font_bold_path=FONT_BOLD,
+            font_light_path=FONT_LIGHT,
+            seed=config['seed'],
+        )
+        paper_rgba = lh_info['paper_rgba']
+        paper_rgba.convert('RGB').save(work / 'paper.png')
+        lower_render_layer = letterhead.apply_optical_edge_wrap(
+            lower_layer, lh_info['paper_rgb'], (lower_pos[0], lower_pos[1] - PANEL[1]),
+        )
+        lanterns = lh_info['lanterns']
+        deco_avoid_lower = lh_info['deco_avoid_lower']
+        gold_seam = lh_info['gold_seam']
+    else:
+        texture.save(work / 'paper.png')
+        paper_rgba = texture.convert('RGBA')
+        lower_render_layer = lower_layer
+        lanterns = []
+        deco_avoid_lower = None
+        gold_seam = False
+        lh_info = {'style': 'classic', 'lanterns': [], 'clouds_placed': 0, 'inscription_side': None}
+
     # Render static center title + timed 91-word pop-in patches clipped strictly to upper_alpha
     title_layer, events = wordcloud_layout.build_render_layers(
         wc_layout, PANEL, alpha, title_color, word_color,
@@ -1203,13 +1246,14 @@ def render(config, out, report):
     )
     upper_base.alpha_composite(title_layer, (0, 0))
 
-    # Plan full-screen editorial A+D New Year fireworks (upper sky + lower paper, avoiding subjects & red loop)
+    # Plan full-screen editorial A+D New Year fireworks (upper sky + lower paper, avoiding subjects, loop & letterhead deco)
     fw_enabled = bool(config.get('fireworks', True)) and config.get('fireworks_style', 'handdrawn-foil') != 'none'
     firework_plan = (
         fireworks.plan_fullscreen_fireworks(
             alpha, lower_layer.getchannel('A'), lower_pos,
             connector_alpha=route['alpha'],
             upper_photo=photo,
+            extra_avoid_lower=deco_avoid_lower,
             seed=config['seed'], duration=duration,
             style=config.get('fireworks_style', 'handdrawn-foil'),
         )
@@ -1217,13 +1261,13 @@ def render(config, out, report):
         else None
     )
 
-    # Export final MP4 with exact bundled BGM + 5 editorial motion layers + start/mid/end review sheets
+    # Export final MP4 with exact bundled BGM + editorial motion layers + start/mid/end review sheets
     video_size = tuple(config['video_size'])
     try:
         video_meta = video_export.export_video(
             upper_base_rgba=upper_base,
-            paper_rgba=texture.convert('RGBA'),
-            lower_layer=lower_layer,
+            paper_rgba=paper_rgba,
+            lower_layer=lower_render_layer,
             lower_pos=lower_pos,
             connector_rgba=stroke,
             connector_points=route['points'],
@@ -1238,6 +1282,8 @@ def render(config, out, report):
             duration=duration,
             video_size=video_size,
             firework_plan=firework_plan,
+            lanterns=lanterns,
+            gold_seam=gold_seam,
             seed=config['seed'],
         )
     except Exception as exc:
@@ -1249,6 +1295,13 @@ def render(config, out, report):
         'video_size': list(video_size),
         'split_y': PANEL[1],
         'theme': paper_theme,
+        'paper_style': paper_style,
+        'letterhead': {
+            'style': paper_style,
+            'lantern_count': len(lanterns),
+            'clouds_placed': lh_info.get('clouds_placed', 0),
+            'inscription_side': lh_info.get('inscription_side'),
+        },
         'accent': title_color,
         'upper_position': [bbox[0], bbox[1]],
         'lower_position': list(lower_pos),
@@ -1374,6 +1427,7 @@ def main():
         },
         'wordcloud': report['wordcloud'],
         'connector': report['connector'],
+        'letterhead': report['letterhead'],
         'fireworks': report['fireworks'],
         'checks': {
             'glyph_coverage': report['glyph_coverage'],
