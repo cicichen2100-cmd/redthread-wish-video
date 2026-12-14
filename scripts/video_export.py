@@ -187,6 +187,7 @@ def export_video(
     fps: int = 24,
     duration: float = 19.5,
     video_size: tuple[int, int] = (1080, 1440),
+    push_in: float = .022,
     firework_plan: dict[str, Any] | None = None,
     lanterns: list[dict[str, Any]] | None = None,
     gold_seam: bool = False,
@@ -354,7 +355,7 @@ def export_video(
                 rgb_full = canvas.convert('RGB')
 
                 # --- 5. Unified gentle whole-canvas breathing zoom (1.000 -> 1.022, zero seam drift!) ---
-                z = 1.0 + 0.022 * (t / max(0.1, duration))
+                z = 1.0 + push_in * (t / max(0.1, duration))
                 if z > 1.0005:
                     zw, zh = round(out_w * z), round(out_h * z)
                     rgb_out = rgb_full.resize((zw, zh), Image.Resampling.BILINEAR)

@@ -24,6 +24,7 @@ except ImportError:
 import check_font_glyphs as glyphs
 import fireworks
 import letterhead
+from portrait_crop import portrait_push_in, portrait_window, rebase_annotations
 import recolor_theme_paper as paper
 import render_connector as connector
 import video_export
@@ -421,6 +422,47 @@ def _edge_evidence_bbox(alpha):
     return alpha.point(lambda value: 255 if value >= EDGE_ALPHA_THRESHOLD else 0).getbbox()
 
 
+def prepare_input(config, source, work, report):
+    """Crop oriented portraits before any layout, using a single source window."""
+    size = source.size
+    full = (0, 0, *size)
+    mask = None
+    # Host masks are delivered on the original canvas. Validate that canvas
+    # before taking the same pixel slice from both layers. When segmenting
+    # locally with annotations, the segmenter receives the crop directly.
+    if 'mask' in config or 'upper_body_box' not in config or 'head_box' not in config:
+        mask, segmentation = get_mask(config, source, work)
+    subject = _edge_evidence_bbox(mask) if mask is not None else None
+    window, mode = portrait_window(size, config, subject)
+    if window != full:
+        config = rebase_annotations(config, size, window)
+        source = source.crop(window)
+        if mask is not None:
+            mask = mask.crop(window)
+    if mode == 'protected-fit' and 'upper_body_box' in config:
+        # Include the remaining strip above the hair in the fit, even when the
+        # background solver must relax its normal margins for a tight selfie.
+        box = list(config['upper_body_box'])
+        box[1] = max(0.0, box[1] - .05)
+        config = {**config, 'upper_body_box': box}
+    if mask is None:
+        mask, segmentation = get_mask(config, source, work)
+    report['segmentation'] = segmentation
+    report['portrait_crop'] = {
+        'applied': window != full, 'mode': mode, 'oriented_size': list(size),
+        'box': list(window), 'size': list(source.size),
+        'coordinates': 'oriented source pixels, right and bottom exclusive',
+    }
+    if size[1] > size[0] and 'head_box' in config:
+        head = config['head_box']
+        region = (math.floor(head[0] * source.width), math.floor(head[1] * source.height),
+                  math.ceil(head[2] * source.width), math.ceil(head[3] * source.height))
+        if mask.crop(region).getbbox() is None:
+            raise RenderError('HEAD_REGION_INVALID', 'The head box does not overlap the selected person.',
+                              'Check the original oriented head box and mask alignment.')
+    return config, source, mask
+
+
 def framing_candidates(source, mask, head_box=None, protected_boxes=None, anchor=None, upper_body_box=None,
                        *, _margin_fraction=1, _background_scale=None, _relax_edges=False):
     """Prefer the original full-bleed crop; fit protected source pixels before filling gaps."""
@@ -431,7 +473,9 @@ def framing_candidates(source, mask, head_box=None, protected_boxes=None, anchor
         raise RenderError('EMPTY_MASK', 'The mask does not contain a foreground subject.')
     cover_scale = max(PANEL[0] / source.width, PANEL[1] / source.height)
     scale = cover_scale if _background_scale is None else _background_scale
-    resized = (math.ceil(source.width * scale), math.ceil(source.height * scale))
+    # An exact 3:2 window must not grow an extra row due to floating-point ceil.
+    resized = (PANEL if _background_scale is None and source.width * PANEL[1] == source.height * PANEL[0]
+               else (math.ceil(source.width * scale), math.ceil(source.height * scale)))
     raster_scale = [resized[i] / source.size[i] for i in (0, 1)]
     source_bbox = mask.getbbox()
     edge_bbox = _edge_evidence_bbox(mask)
@@ -1097,8 +1141,7 @@ def render(config, out, report):
         raise RenderError('SOURCE_UNREADABLE', str(exc)) from exc
     report['source'] = {'path': str(config['source']), 'sha256': sha256(config['source']), 'oriented_size': list(source.size)}
 
-    mask, segmentation = get_mask(config, source, work)
-    report['segmentation'] = segmentation
+    config, source, mask = prepare_input(config, source, work, report)
     mask.save(work / 'source-mask.png')
 
     defaults = wordcloud_layout.load_default_copy(DEFAULT_COPY)
@@ -1135,7 +1178,8 @@ def render(config, out, report):
     route = loop_res['route']
 
     def to_lower(box):
-        return [(box[i] - bbox[i % 2]) * lower_ratio + lower_pos[i % 2] for i in range(4)]
+        return [(box[i] - bbox[i % 2]) * lower_layer.size[i % 2] / canonical.size[i % 2]
+                + lower_pos[i % 2] for i in range(4)]
 
     canonical.save(work / 'canonical-subject.png')
     alpha.save(work / 'upper-alpha.png')
@@ -1263,6 +1307,16 @@ def render(config, out, report):
 
     # Export final MP4 with exact bundled BGM + editorial motion layers + start/mid/end review sheets
     video_size = tuple(config['video_size'])
+    push_in = .022
+    if report['portrait_crop']['mode'] != 'unchanged':
+        heads = report.get('head_crop_check', {})
+        guarded = [heads['head_box_panel'], heads['lower_head_box']] if heads else [bbox]
+        for box in config.get('protected_boxes', []):
+            panel_box = [v * transform['resized'][i % 2] - transform['crop_offset'][i % 2]
+                         for i, v in enumerate(box)]
+            guarded.extend((panel_box, to_lower(panel_box)))
+        push_in = portrait_push_in(CANVAS, guarded)
+        report['portrait_crop']['end_zoom'] = 1 + push_in
     try:
         video_meta = video_export.export_video(
             upper_base_rgba=upper_base,
@@ -1281,6 +1335,7 @@ def render(config, out, report):
             fps=fps,
             duration=duration,
             video_size=video_size,
+            push_in=push_in,
             firework_plan=firework_plan,
             lanterns=lanterns,
             gold_seam=gold_seam,
@@ -1403,6 +1458,7 @@ def main():
         print(json.dumps({
             'status': report['status'], 'report': str(out / 'report.json'),
             'brief': report.get('brief'), 'background': report.get('background'),
+            'portrait_crop': report.get('portrait_crop'),
             'error': report['error'], 'visual_review': 'not_performed',
         }, ensure_ascii=False))
         return 2
@@ -1418,6 +1474,7 @@ def main():
         'background': report.get('background'),
         'image_generation_used': report['image_generation_used'],
         'composition': {
+            'portrait_crop': report.get('portrait_crop'),
             'layout_mode': report.get('transform', {}).get('layout_mode'),
             'crop_offset': report.get('transform', {}).get('crop_offset'),
             'lower_position': report.get('lower_position'),
